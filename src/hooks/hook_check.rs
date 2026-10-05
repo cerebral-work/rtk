@@ -74,6 +74,12 @@ fn check_and_warn() -> Option<()> {
     if status == HookStatus::Ok {
         return Some(());
     }
+    // Deterministic mode (RTK_DETERMINISTIC): the once/day hook warnings are
+    // state-dependent stderr bytes in agent transcripts — suppress them
+    // (estate TOD-291).
+    if crate::core::deterministic::enabled() {
+        return Some(());
+    }
     let suppress_missing = status == HookStatus::Missing
         && (crate::core::config::hook_warning_suppressed() || is_any_agent_configured());
     let warning = warning_text(status, suppress_missing)?;

@@ -655,6 +655,11 @@ fn print_pipeline_row(label: &str, activity: String, saved: i64, pct: f64) {
 /// that `hook_check::is_any_agent_configured` finds for another agent hides it
 /// too. The outdated-hook arm stays visible either way.
 fn warn_hook_issues() {
+    // Deterministic mode (RTK_DETERMINISTIC): conditional warnings are
+    // state-dependent bytes in the transcript — suppress them (TOD-291).
+    if crate::core::deterministic::enabled() {
+        return;
+    }
     match hook_check::status() {
         hook_check::HookStatus::Missing
             if !crate::core::config::hook_warning_suppressed()
@@ -828,14 +833,18 @@ pub fn run(
                 summary.avg_savings_pct
             ),
         );
-        print_kpi(
-            "Total exec time",
-            format!(
-                "{} (avg {})",
-                format_duration(summary.total_time_ms),
-                format_duration(summary.avg_time_ms)
-            ),
-        );
+        // Deterministic mode (RTK_DETERMINISTIC): exec time varies per run and
+        // busts downstream prompt caches — omit the KPI entirely.
+        if !crate::core::deterministic::enabled() {
+            print_kpi(
+                "Total exec time",
+                format!(
+                    "{} (avg {})",
+                    format_duration(summary.total_time_ms),
+                    format_duration(summary.avg_time_ms)
+                ),
+            );
+        }
         print_efficiency_meter(summary.avg_savings_pct);
         print_oversized_excluded(summary.oversized_excluded);
         for gap in crate::hooks::init::claude_hook_gaps() {
@@ -1402,10 +1411,12 @@ fn print_kpi(label: &str, value: String) {
 }
 
 fn command_time_label(command: &str, avg_time_ms: u64) -> String {
-    if crate::core::tracking::is_timed_command(command) {
-        format_duration(avg_time_ms)
-    } else {
+    // Deterministic mode (TOD-286): per-command avg-time varies per run — pin
+    // the cell to a fixed placeholder.
+    if crate::core::deterministic::enabled() || !crate::core::tracking::is_timed_command(command) {
         "-".to_string()
+    } else {
+        format_duration(avg_time_ms)
     }
 }
 
