@@ -127,14 +127,18 @@ pub fn run(
                 summary.avg_savings_pct
             ),
         );
-        print_kpi(
-            "Total exec time",
-            format!(
-                "{} (avg {})",
-                format_duration(summary.total_time_ms),
-                format_duration(summary.avg_time_ms)
-            ),
-        );
+        // Deterministic mode (RTK_DETERMINISTIC): exec time varies per run and
+        // busts downstream prompt caches — omit the KPI entirely.
+        if !crate::core::deterministic::enabled() {
+            print_kpi(
+                "Total exec time",
+                format!(
+                    "{} (avg {})",
+                    format_duration(summary.total_time_ms),
+                    format_duration(summary.avg_time_ms)
+                ),
+            );
+        }
         print_efficiency_meter(summary.avg_savings_pct);
         println!();
 
@@ -142,7 +146,10 @@ pub fn run(
         // `suppress_hook_warning` hides the missing-hook arm here too: a user who
         // runs rtk without hooks on purpose reads this report most often, and the
         // outdated-hook arm stays visible either way.
+        // Deterministic mode (RTK_DETERMINISTIC): conditional warnings are
+        // state-dependent bytes in the transcript — suppress them (TOD-291).
         match hook_check::status() {
+            _ if crate::core::deterministic::enabled() => {}
             hook_check::HookStatus::Missing if !crate::core::config::hook_warning_suppressed() => {
                 eprintln!(
                     "{}",
@@ -257,11 +264,17 @@ pub fn run(
                 );
                 let pct_plain = format!("{:>6}", format!("{pct:.1}%"));
                 let pct_cell = colorize_pct_cell(*pct, &pct_plain); // added: color-coded percentage
-                let time_cell = format!(
-                    "{:>time_width$}",
-                    format_duration(*avg_time),
-                    time_width = time_width
-                );
+                // Deterministic mode (TOD-286): per-command avg-time varies per
+                // run — pin the cell to a fixed placeholder.
+                let time_cell = if crate::core::deterministic::enabled() {
+                    format!("{:>time_width$}", "-", time_width = time_width)
+                } else {
+                    format!(
+                        "{:>time_width$}",
+                        format_duration(*avg_time),
+                        time_width = time_width
+                    )
+                };
                 let impact = mini_bar(*saved, max_saved, impact_width); // added: impact bar
                 println!(
                     "{}  {}  {}  {}  {}  {}  {}",
