@@ -207,13 +207,17 @@ pub fn run(
                 .max()
                 .unwrap_or(5)
                 .max(5);
-            let time_width = summary
-                .by_command
-                .iter()
-                .map(|(_, _, _, _, avg_time)| format_duration(*avg_time).len())
-                .max()
-                .unwrap_or(6)
-                .max(6);
+            let time_width = if crate::core::deterministic::enabled() {
+                6
+            } else {
+                summary
+                    .by_command
+                    .iter()
+                    .map(|(_, _, _, _, avg_time)| format_duration(*avg_time).len())
+                    .max()
+                    .unwrap_or(6)
+                    .max(6)
+            };
 
             let table_width = 3
                 + 2
@@ -368,9 +372,16 @@ pub fn run(
 
 // ── Display helpers (TTY-aware) ── // added: entire section
 
+/// True when ANSI styling should be emitted (TTY stdout and not deterministic mode).
+/// Deterministic mode (RTK_DETERMINISTIC, estate TOD-289) suppresses ANSI escapes
+/// even under a pseudo-TTY so piped and PTY runs emit byte-identical output.
+fn use_color() -> bool {
+    !crate::core::deterministic::enabled() && std::io::stdout().is_terminal()
+}
+
 /// Format text with bold styling (TTY-aware). // added
 fn styled(text: &str, strong: bool) -> String {
-    if !std::io::stdout().is_terminal() {
+    if !use_color() {
         return text.to_string();
     }
     if strong {
@@ -387,7 +398,7 @@ fn print_kpi(label: &str, value: String) {
 
 /// Colorize percentage based on savings tier (TTY-aware). // added
 fn colorize_pct_cell(pct: f64, padded: &str) -> String {
-    if !std::io::stdout().is_terminal() {
+    if !use_color() {
         return padded.to_string();
     }
     if pct >= 70.0 {
@@ -418,7 +429,7 @@ fn truncate_for_column(text: &str, width: usize) -> String {
 
 /// Style command names with cyan+bold (TTY-aware). // added
 fn style_command_cell(cmd: &str) -> String {
-    if !std::io::stdout().is_terminal() {
+    if !use_color() {
         return cmd.to_string();
     }
     cmd.bright_cyan().bold().to_string()
@@ -433,7 +444,7 @@ fn mini_bar(value: usize, max: usize, width: usize) -> String {
     let filled = filled.min(width);
     let mut bar = "█".repeat(filled);
     bar.push_str(&"░".repeat(width - filled));
-    if std::io::stdout().is_terminal() {
+    if use_color() {
         bar.cyan().to_string()
     } else {
         bar
@@ -445,7 +456,7 @@ fn print_efficiency_meter(pct: f64) {
     let width = 24usize;
     let filled = (((pct / 100.0) * width as f64).round() as usize).min(width);
     let meter = format!("{}{}", "█".repeat(filled), "░".repeat(width - filled));
-    if std::io::stdout().is_terminal() {
+    if use_color() {
         let pct_str = format!("{pct:.1}%");
         let colored_pct = if pct >= 70.0 {
             pct_str.green().bold().to_string()
@@ -477,7 +488,7 @@ fn recall_verdict(elisions: i64, recalls: i64) -> &'static str {
 }
 
 fn colorize_recall_rate(pct: i64, padded: &str) -> String {
-    if !std::io::stdout().is_terminal() {
+    if !use_color() {
         return padded.to_string();
     }
     if pct >= 30 {

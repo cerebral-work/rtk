@@ -35,20 +35,35 @@ fn parse_usize_attr(reader: &Reader<&[u8]>, start: &BytesStart<'_>, key: &[u8]) 
         .unwrap_or(0)
 }
 
-fn parse_trx_duration(start: &str, finish: &str) -> Option<String> {
+fn parse_trx_duration_with_mode(start: &str, finish: &str, deterministic: bool) -> Option<String> {
     let start_dt = DateTime::parse_from_rfc3339(start).ok()?;
     let finish_dt = DateTime::parse_from_rfc3339(finish).ok()?;
-    format_duration_between(start_dt, finish_dt)
+    format_duration_between_with_mode(start_dt, finish_dt, deterministic)
 }
 
 fn format_duration_between(
     start_dt: DateTime<FixedOffset>,
     finish_dt: DateTime<FixedOffset>,
 ) -> Option<String> {
+    format_duration_between_with_mode(start_dt, finish_dt, crate::core::deterministic::enabled())
+}
+
+fn format_duration_between_with_mode(
+    start_dt: DateTime<FixedOffset>,
+    finish_dt: DateTime<FixedOffset>,
+    deterministic: bool,
+) -> Option<String> {
     let diff = finish_dt.signed_duration_since(start_dt);
     let millis = diff.num_milliseconds();
     if millis <= 0 {
         return None;
+    }
+
+    // Deterministic mode (RTK_DETERMINISTIC, estate TOD-288): wall-clock TRX
+    // duration varies per run — pin to a fixed placeholder so repeated runs
+    // emit byte-identical summaries and override variable binlog/raw durations.
+    if deterministic {
+        return Some("-".to_string());
     }
 
     if millis >= 1_000 {
@@ -117,26 +132,30 @@ pub fn parse_trx_files_in_dir_since(dir: &Path, since: Option<SystemTime>) -> Op
     let mut summaries = Vec::new();
     let mut min_start: Option<DateTime<FixedOffset>> = None;
     let mut max_finish: Option<DateTime<FixedOffset>> = None;
-    let entries = std::fs::read_dir(dir).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path
-            .extension()
-            .is_none_or(|e| !e.eq_ignore_ascii_case("trx"))
-        {
-            continue;
-        }
-
-        if let Some(since) = since {
-            let modified = match entry.metadata().ok().and_then(|m| m.modified().ok()) {
-                Some(modified) => modified,
-                None => continue,
-            };
-            if modified < since {
-                continue;
+    let mut trx_paths: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path
+                .extension()
+                .is_none_or(|e| !e.eq_ignore_ascii_case("trx"))
+            {
+                return None;
             }
-        }
+            if let Some(since) = since {
+                let modified = entry.metadata().ok()?.modified().ok()?;
+                if modified < since {
+                    return None;
+                }
+            }
+            Some(path)
+        })
+        .collect();
+    // Sort paths so merged failed_tests order does not depend on filesystem readdir order.
+    trx_paths.sort();
 
+    for path in trx_paths {
         let content = match std::fs::read_to_string(&path) {
             Ok(content) => content,
             Err(_) => continue,
@@ -205,6 +224,10 @@ fn find_recent_trx_in_dir(dir: &Path) -> Option<PathBuf> {
 }
 
 fn parse_trx_content(content: &str) -> Option<TestSummary> {
+    parse_trx_content_with_mode(content, crate::core::deterministic::enabled())
+}
+
+fn parse_trx_content_with_mode(content: &str, deterministic: bool) -> Option<TestSummary> {
     #[derive(Clone, Copy)]
     enum CaptureField {
         Message,
@@ -231,7 +254,8 @@ fn parse_trx_content(content: &str) -> Option<TestSummary> {
                     let start = extract_attr_value(&reader, &e, b"start");
                     let finish = extract_attr_value(&reader, &e, b"finish");
                     if let (Some(start), Some(finish)) = (start, finish) {
-                        summary.duration_text = parse_trx_duration(&start, &finish);
+                        summary.duration_text =
+                            parse_trx_duration_with_mode(&start, &finish, deterministic);
                     }
                 }
                 b"Counters" => {
@@ -271,7 +295,8 @@ fn parse_trx_content(content: &str) -> Option<TestSummary> {
                     let start = extract_attr_value(&reader, &e, b"start");
                     let finish = extract_attr_value(&reader, &e, b"finish");
                     if let (Some(start), Some(finish)) = (start, finish) {
-                        summary.duration_text = parse_trx_duration(&start, &finish);
+                        summary.duration_text =
+                            parse_trx_duration_with_mode(&start, &finish, deterministic);
                     }
                 }
                 b"Counters" => {
@@ -599,5 +624,62 @@ mod tests {
         let summary = parse_trx_files_in_dir_since(&trx_dir, None).expect("summary");
         assert_eq!(summary.total, 3);
         assert_eq!(summary.failed, 1);
+    }
+
+    #[test]
+    fn test_format_duration_between_deterministic_pins_variable_duration() {
+        let start = DateTime::parse_from_rfc3339("2026-02-21T12:57:27.0000000+01:00").unwrap();
+        let finish_fast =
+            DateTime::parse_from_rfc3339("2026-02-21T12:57:27.4500000+01:00").unwrap();
+        let finish_slow =
+            DateTime::parse_from_rfc3339("2026-02-21T12:57:39.3000000+01:00").unwrap();
+
+        assert_eq!(
+            format_duration_between_with_mode(start, finish_fast, true).as_deref(),
+            Some("-")
+        );
+        assert_eq!(
+            format_duration_between_with_mode(start, finish_slow, true).as_deref(),
+            Some("-")
+        );
+        assert_eq!(format_duration_between_with_mode(start, start, true), None);
+
+        assert_eq!(
+            format_duration_between_with_mode(start, finish_fast, false).as_deref(),
+            Some("450 ms")
+        );
+        assert_eq!(
+            format_duration_between_with_mode(start, finish_slow, false).as_deref(),
+            Some("12.3 s")
+        );
+    }
+
+    #[test]
+    fn test_parse_trx_content_deterministic_identical_across_timings() {
+        let trx_fast = r#"<?xml version="1.0" encoding="utf-8"?>
+<TestRun xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010">
+  <Times start="2026-02-21T12:57:27.0000000+01:00" finish="2026-02-21T12:57:29.5000000+01:00" />
+  <ResultSummary outcome="Completed">
+    <Counters total="10" executed="10" passed="10" failed="0" />
+  </ResultSummary>
+</TestRun>"#;
+        let trx_slow = r#"<?xml version="1.0" encoding="utf-8"?>
+<TestRun xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010">
+  <Times start="2026-02-21T12:57:27.0000000+01:00" finish="2026-02-21T12:57:45.7000000+01:00" />
+  <ResultSummary outcome="Completed">
+    <Counters total="10" executed="10" passed="10" failed="0" />
+  </ResultSummary>
+</TestRun>"#;
+
+        let det_fast = parse_trx_content_with_mode(trx_fast, true).expect("fast trx");
+        let det_slow = parse_trx_content_with_mode(trx_slow, true).expect("slow trx");
+        assert_eq!(det_fast.duration_text.as_deref(), Some("-"));
+        assert_eq!(det_fast.duration_text, det_slow.duration_text);
+        assert_eq!(det_fast.passed, det_slow.passed);
+
+        let norm_fast = parse_trx_content_with_mode(trx_fast, false).expect("fast trx");
+        let norm_slow = parse_trx_content_with_mode(trx_slow, false).expect("slow trx");
+        assert_eq!(norm_fast.duration_text.as_deref(), Some("2.5 s"));
+        assert_eq!(norm_slow.duration_text.as_deref(), Some("18.7 s"));
     }
 }

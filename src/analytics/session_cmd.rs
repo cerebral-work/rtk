@@ -26,6 +26,30 @@ impl SessionSummary {
     }
 }
 
+/// Format a session mtime for display.
+///
+/// In deterministic mode (RTK_DETERMINISTIC, estate TOD-290), emit a fixed UTC
+/// calendar date (`YYYY-MM-DD`) instead of wall-clock-relative strings
+/// (`Today` / `Yesterday` / `Nd ago`) so output does not drift across days.
+fn format_session_date(modified: std::time::SystemTime, deterministic: bool) -> String {
+    if deterministic {
+        return chrono::DateTime::<chrono::Utc>::from(modified)
+            .format("%Y-%m-%d")
+            .to_string();
+    }
+    let elapsed = std::time::SystemTime::now()
+        .duration_since(modified)
+        .unwrap_or_default();
+    let days = elapsed.as_secs() / 86400;
+    if days == 0 {
+        "Today".to_string()
+    } else if days == 1 {
+        "Yesterday".to_string()
+    } else {
+        format!("{}d ago", days)
+    }
+}
+
 /// Count RTK-covered commands from extracted commands.
 /// A command is "covered" if it either:
 /// - is an explicit rtk invocation, excluding `rtk proxy` (see `is_already_rtk` —
@@ -118,19 +142,7 @@ pub fn run(_verbose: u8) -> Result<()> {
         // Extract date from mtime
         let date = fs::metadata(path)
             .and_then(|m| m.modified())
-            .map(|t| {
-                let elapsed = std::time::SystemTime::now()
-                    .duration_since(t)
-                    .unwrap_or_default();
-                let days = elapsed.as_secs() / 86400;
-                if days == 0 {
-                    "Today".to_string()
-                } else if days == 1 {
-                    "Yesterday".to_string()
-                } else {
-                    format!("{}d ago", days)
-                }
-            })
+            .map(|t| format_session_date(t, crate::core::deterministic::enabled()))
             .unwrap_or_else(|_| "?".to_string());
 
         summaries.push(SessionSummary {
@@ -454,5 +466,18 @@ mod tests {
         let (total, rtk, _) = count_rtk_commands(&cmds);
         assert_eq!(total, 2, "chain splits into cd + rtk ls");
         assert_eq!(rtk, 1, "rtk ls is covered, cd is not");
+    }
+
+    #[test]
+    fn test_format_session_date_deterministic_uses_fixed_utc_date() {
+        let fixed = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_769_904_000); // 2026-02-01T00:00:00Z
+        assert_eq!(format_session_date(fixed, true), "2026-02-01");
+
+        let now = std::time::SystemTime::now();
+        assert_eq!(format_session_date(now, false), "Today");
+        let yesterday = now - std::time::Duration::from_secs(86_400 + 60);
+        assert_eq!(format_session_date(yesterday, false), "Yesterday");
+        let three_days = now - std::time::Duration::from_secs(3 * 86_400 + 60);
+        assert_eq!(format_session_date(three_days, false), "3d ago");
     }
 }
