@@ -1211,13 +1211,24 @@ fn format_issue(issue: &binlog::BinlogIssue, kind: &str) -> String {
     )
 }
 
+fn format_summary_duration(duration_text: Option<&str>, deterministic: bool) -> &str {
+    if deterministic {
+        "-"
+    } else {
+        duration_text.unwrap_or("unknown")
+    }
+}
+
 /// Format the build summary for stdout.
 ///
 /// `_binlog_path` is intentionally unused — the binlog is a temporary file
 /// that has already been cleaned up by the time this runs.
 fn format_build_output(summary: &binlog::BuildSummary, _binlog_path: &Path) -> String {
     let status_icon = if summary.succeeded { "ok" } else { "fail" };
-    let duration = summary.duration_text.as_deref().unwrap_or("unknown");
+    let duration = format_summary_duration(
+        summary.duration_text.as_deref(),
+        crate::core::deterministic::enabled(),
+    );
 
     const MAX_BUILD_ERRORS: usize = CAP_ERRORS;
     const MAX_BUILD_WARNINGS: usize = CAP_WARNINGS;
@@ -1342,7 +1353,10 @@ fn format_test_output(
 ) -> String {
     let has_failures = summary.failed > 0 || !summary.failed_tests.is_empty();
     let status_icon = if has_failures { "fail" } else { "ok" };
-    let duration = summary.duration_text.as_deref().unwrap_or("unknown");
+    let duration = format_summary_duration(
+        summary.duration_text.as_deref(),
+        crate::core::deterministic::enabled(),
+    );
     let warning_count = warnings.len();
     let counts_unavailable = summary.passed == 0
         && summary.failed == 0
@@ -1491,7 +1505,10 @@ fn format_restore_output(
 ) -> String {
     let has_errors = summary.errors > 0;
     let status_icon = if has_errors { "fail" } else { "ok" };
-    let duration = summary.duration_text.as_deref().unwrap_or("unknown");
+    let duration = format_summary_duration(
+        summary.duration_text.as_deref(),
+        crate::core::deterministic::enabled(),
+    );
 
     const MAX_FORMAT_ERRORS: usize = CAP_ERRORS;
     const MAX_FORMAT_WARNINGS: usize = CAP_WARNINGS;
@@ -3732,5 +3749,15 @@ mod tests {
                 Some(ValueSpec::value()),
             )],
         );
+    }
+
+    #[test]
+    fn test_format_summary_duration_respects_deterministic_mode() {
+        assert_eq!(format_summary_duration(Some("2.5 s"), true), "-");
+        assert_eq!(format_summary_duration(Some("00:00:04.20"), true), "-");
+        assert_eq!(format_summary_duration(None, true), "-");
+
+        assert_eq!(format_summary_duration(Some("2.5 s"), false), "2.5 s");
+        assert_eq!(format_summary_duration(None, false), "unknown");
     }
 }

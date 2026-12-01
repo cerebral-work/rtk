@@ -5,6 +5,7 @@
 
 use crate::core::tracking::{DayStats, MonthStats, WeekStats, average_time_ms};
 use crate::core::utils::format_tokens;
+use std::fmt::Write as _;
 
 /// Format duration in milliseconds to human-readable string
 pub fn format_duration(ms: u64) -> String {
@@ -61,25 +62,36 @@ pub trait PeriodStats {
     fn separator_width() -> usize;
 }
 
-/// Generic table printer for any period statistics
-pub fn print_period_table<T: PeriodStats>(data: &[T]) {
+/// Format a period statistics table into a String.
+///
+/// When `deterministic` is true (RTK_DETERMINISTIC, estate TOD-287), run-varying
+/// execution durations in the `Time` column (both per-period rows and `TOTAL`)
+/// are pinned to `"-"` so repeated runs over the same token counts emit
+/// byte-identical output.
+pub(crate) fn format_period_table_with_mode<T: PeriodStats>(
+    data: &[T],
+    deterministic: bool,
+) -> String {
+    let mut out = String::new();
     if data.is_empty() {
-        println!("No {} data available.", T::label().to_lowercase());
-        return;
+        let _ = writeln!(out, "No {} data available.", T::label().to_lowercase());
+        return out;
     }
 
     let period_width = T::period_width();
     let separator = "═".repeat(T::separator_width());
 
-    println!(
+    let _ = writeln!(
+        out,
         "\n{} {} Breakdown ({} {}s)",
         T::icon(),
         T::label(),
         data.len(),
         T::label().to_lowercase()
     );
-    println!("{}", separator);
-    println!(
+    let _ = writeln!(out, "{}", separator);
+    let _ = writeln!(
+        out,
         "{:<width$} {:>7} {:>10} {:>10} {:>10} {:>7} {:>8}",
         match T::label() {
             "Weekly" => "Week",
@@ -94,10 +106,16 @@ pub fn print_period_table<T: PeriodStats>(data: &[T]) {
         "Time",
         width = period_width
     );
-    println!("{}", "─".repeat(T::separator_width()));
+    let _ = writeln!(out, "{}", "─".repeat(T::separator_width()));
 
     for period in data {
-        println!(
+        let time_cell = if deterministic {
+            "-".to_string()
+        } else {
+            format_duration(period.avg_time_ms())
+        };
+        let _ = writeln!(
+            out,
             "{:<width$} {:>7} {:>10} {:>10} {:>10} {:>6.1}% {:>8}",
             period.period(),
             period.commands(),
@@ -105,7 +123,7 @@ pub fn print_period_table<T: PeriodStats>(data: &[T]) {
             format_tokens(period.output_tokens()),
             format_tokens(period.saved_tokens()),
             period.savings_pct(),
-            format_duration(period.avg_time_ms()),
+            time_cell,
             width = period_width
         );
     }
@@ -121,9 +139,15 @@ pub fn print_period_table<T: PeriodStats>(data: &[T]) {
         0.0
     };
     let avg_time = total_avg_time_ms(data);
+    let total_time_cell = if deterministic {
+        "-".to_string()
+    } else {
+        format_duration(avg_time)
+    };
 
-    println!("{}", "─".repeat(T::separator_width()));
-    println!(
+    let _ = writeln!(out, "{}", "─".repeat(T::separator_width()));
+    let _ = writeln!(
+        out,
         "{:<width$} {:>7} {:>10} {:>10} {:>10} {:>6.1}% {:>8}",
         "TOTAL",
         total_cmds,
@@ -131,10 +155,19 @@ pub fn print_period_table<T: PeriodStats>(data: &[T]) {
         format_tokens(total_output),
         format_tokens(total_saved),
         avg_pct,
-        format_duration(avg_time),
+        total_time_cell,
         width = period_width
     );
-    println!();
+    let _ = writeln!(out);
+    out
+}
+
+/// Generic table printer for any period statistics
+pub fn print_period_table<T: PeriodStats>(data: &[T]) {
+    print!(
+        "{}",
+        format_period_table_with_mode(data, crate::core::deterministic::enabled())
+    );
 }
 
 /// Mean exec time across all periods, weighted by each period's timed commands.
@@ -452,5 +485,82 @@ mod tests {
         ];
 
         assert_eq!(total_avg_time_ms(&data), 150);
+    }
+
+    #[test]
+    fn test_format_period_table_deterministic_pins_durations() {
+        let fast = vec![
+            DayStats {
+                date: "2026-01-20".to_string(),
+                commands: 10,
+                input_tokens: 1000,
+                output_tokens: 500,
+                saved_tokens: 200,
+                savings_pct: 20.0,
+                total_time_ms: 1500,
+                avg_time_ms: 150,
+                timed_commands: 10,
+            },
+            DayStats {
+                date: "2026-01-21".to_string(),
+                commands: 15,
+                input_tokens: 1500,
+                output_tokens: 750,
+                saved_tokens: 300,
+                savings_pct: 30.0,
+                total_time_ms: 2250,
+                avg_time_ms: 150,
+                timed_commands: 15,
+            },
+        ];
+        let slow = vec![
+            DayStats {
+                date: "2026-01-20".to_string(),
+                commands: 10,
+                input_tokens: 1000,
+                output_tokens: 500,
+                saved_tokens: 200,
+                savings_pct: 20.0,
+                total_time_ms: 84_200,
+                avg_time_ms: 8_420,
+                timed_commands: 10,
+            },
+            DayStats {
+                date: "2026-01-21".to_string(),
+                commands: 15,
+                input_tokens: 1500,
+                output_tokens: 750,
+                saved_tokens: 300,
+                savings_pct: 30.0,
+                total_time_ms: 185_000,
+                avg_time_ms: 12_333,
+                timed_commands: 15,
+            },
+        ];
+
+        let det_fast = format_period_table_with_mode(&fast, true);
+        let det_slow = format_period_table_with_mode(&slow, true);
+        assert_eq!(
+            det_fast, det_slow,
+            "deterministic period table must be byte-identical across differing execution times"
+        );
+        assert!(!det_fast.contains("150ms"));
+        assert!(!det_fast.contains("8.4s"));
+        assert!(
+            det_fast
+                .lines()
+                .any(|l| l.starts_with("2026-01-20") && l.trim_end().ends_with('-'))
+        );
+        assert!(
+            det_fast
+                .lines()
+                .any(|l| l.starts_with("TOTAL") && l.trim_end().ends_with('-'))
+        );
+
+        let normal_fast = format_period_table_with_mode(&fast, false);
+        let normal_slow = format_period_table_with_mode(&slow, false);
+        assert_ne!(normal_fast, normal_slow);
+        assert!(normal_fast.contains("150ms"));
+        assert!(normal_slow.contains("8.4s"));
     }
 }
